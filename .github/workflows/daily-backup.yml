@@ -1,0 +1,100 @@
+name: daily db backup
+
+on:
+  schedule:
+    # 每天 05:00 北京时间 = UTC 前一天 21:00
+    - cron: "0 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: bk
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client >/dev/null
+
+      - name: Dump and encrypt database
+        env:
+          PG_DSN: ${{ secrets.EXTERNAL_PG_DSN }}
+          PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${PG_DSN}"
+          echo "::add-mask::${PASSPHRASE}"
+          STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+          RAW="db-${STAMP}.dump.gz"
+          OUT="db-${STAMP}.dump.gz.gpg"
+          # dump -> gzip -> AES256 symmetric encryption
+          pg_dump "$PG_DSN" -Fc -Z 6 | gzip -1 \
+            | gpg --batch --yes --symmetric --cipher-algo AES256 \
+                  --pinentry-mode loopback --passphrase "$PASSPHRASE" -o "$OUT"
+          rm -f "$RAW"
+          SIZE=$(stat -c%s "$OUT")
+          if [ "$SIZE" -lt 1024 ]; then
+            echo "::error::encrypted dump too small (${SIZE}B),疑似失败"
+            exit 1
+          fi
+          echo "DUMP_FILE=${OUT}" >> "$GITHUB_ENV"
+          echo "BACKUP_NAME=${STAMP}" >> "$GITHUB_ENV"
+          echo "✓ 加密备份完成: ${OUT} ($(numfmt --to=iec "$SIZE"))"
+
+      - name: Upload encrypted backup artifact (2-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BACKUP_NAME }}
+          path: ${{ env.DUMP_FILE }}
+          retention-days: 2
+          if-no-files-found: error
+
+      - name: Prune backups older than 2 days
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e +o pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          CUTOFF=$(date -u -d '2 days ago' +%s)
+          gh api "repos/${REPO}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name|test("^[0-9]{8}T[0-9]{6}Z$")) | "\(.id) \(.created_at)"' \
+          | while read -r id created; do
+            [ -z "$id" ] && continue
+            TS=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
+            if [ "$TS" -lt "$CUTOFF" ]; then
+              gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" >/dev/null 2>&1 \
+                && echo "  deleted expired artifact ${id}"
+            fi
+          done
+          echo "✓ prune done"
+          exit 0
+
+      - name: Prune old workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e +o pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          CUTOFF=$(date -u -d '2 days ago' +%s)
+          echo "=== 清理 2 天前的 workflow run 记录 ==="
+          gh api "repos/${REPO}/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status=="completed") | "\(.id) \(.created_at)"' \
+          | while read -r id created; do
+            [ -z "$id" ] && continue
+            [ "$id" = "${GITHUB_RUN_ID}" ] && continue
+            TS=$(date -u -d "$created" +%s 2>/dev/null || echo 0)
+            if [ "$TS" -lt "$CUTOFF" ]; then
+              gh api -X DELETE "repos/${REPO}/actions/runs/${id}" >/dev/null 2>&1 \
+                && echo "  deleted old run ${id}"
+            fi
+          done
+          echo "✓ old runs pruned"
+          exit 0
